@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseStream — Live Telemetry & Log Engine</title>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="status-dot" id="streamDot"></span>
+      <h1>PulseStream <span>Telemetry</span></h1>
+    </div>
+
+    <div class="controls">
+      <div class="filter-group">
+        <button class="filter-btn active" data-level="ALL">ALL</button>
+        <button class="filter-btn" data-level="INFO">INFO</button>
+        <button class="filter-btn" data-level="WARN">WARN</button>
+        <button class="filter-btn" data-level="ERROR">ERROR</button>
+      </div>
+
+      <input type="text" id="searchInput" placeholder="Filter by service, trace ID, or regex..." />
+
+      <select id="rateSelect" title="Ingestion Rate">
+        <option value="10">10 logs/s</option>
+        <option value="100" selected>100 logs/s</option>
+        <option value="500">500 logs/s (Stress)</option>
+      </select>
+
+      <button id="toggleBtn" class="btn-primary">Pause</button>
+      <button id="clearBtn" class="btn-secondary">Clear</button>
+    </div>
+  </header>
+
+  <section class="metrics-bar">
+    <div class="metric-card">
+      <span class="metric-label">Buffer Usage</span>
+      <span class="metric-value" id="bufferCount">0 / 10,000</span>
+    </div>
+    <div class="metric-card">
+      <span class="metric-label">Matched Logs</span>
+      <span class="metric-value" id="matchedCount">0</span>
+    </div>
+    <div class="metric-card">
+      <span class="metric-label">Error Rate</span>
+      <span class="metric-value error-text" id="errorRate">0.0%</span>
+    </div>
+    <div class="metric-card sparkline-card">
+      <span class="metric-label">Throughput (events/sec)</span>
+      <canvas id="sparkline" width="220" height="36"></canvas>
+    </div>
+  </section>
+
+  <main class="log-viewport" id="viewport">
+    <div class="log-spacer" id="spacer">
+      <div class="log-content" id="logContent"></div>
+    </div>
+    <button id="jumpBottomBtn" class="jump-btn hidden">↓ Resume Auto-Scroll</button>
+  </main>
+
+  <script >
+    const MAX_BUFFER = 10000;
+const ROW_HEIGHT = 32;
+
+// State
+let ringBuffer = [];
+let filteredLogs = [];
+let isPaused = false;
+let activeLevel = 'ALL';
+let searchQuery = '';
+let autoScroll = true;
+let logsPerSec = 100;
+let throughputHistory = new Array(30).fill(0);
+let currentSecCount = 0;
+
+// DOM Elements
+const viewport = document.getElementById('viewport');
+const spacer = document.getElementById('spacer');
+const logContent = document.getElementById('logContent');
+const bufferCountEl = document.getElementById('bufferCount');
+const matchedCountEl = document.getElementById('matchedCount');
+const errorRateEl = document.getElementById('errorRate');
+const jumpBottomBtn = document.getElementById('jumpBottomBtn');
+const toggleBtn = document.getElementById('toggleBtn');
+const streamDot = document.getElementById('streamDot');
+const sparkCanvas = document.getElementById('sparkline');
+const sparkCtx = sparkCanvas.getContext('2d');
+
+// Mock Telemetry Generator
+const SERVICES = ['auth-gateway', 'payment-worker', 'edge-router', 'db-replica-02', 'ml-inference'];
+const MESSAGES = {
+  INFO: [
+    'GET /v1/users/profile 200 OK (14ms)',
+    'Cache hit for session_token_98a7f',
+    'Worker heartbeat acknowledged by coordinator',
+    'Batch telemetry flush completed (250 records)'
+  ],
+  WARN: [
+    'Connection pool utilization reached 82%',
+    'Upstream latency spike detected: 420ms > 250ms SLA',
+    'Retrying idempotent webhook delivery (attempt 2/5)'
+  ],
+  ERROR: [
+    'Unhandled Rejection: ECONNRESET on tcp://10.0.4.19:5432',
+    'JWT signature verification failed: token expired',
+    'Deadlock detected while updating ledger_entries'
+  ]
+};
+
+function generateLog() {
+  const roll = Math.random();
+  const level = roll < 0.78 ? 'INFO' : roll < 0.93 ? 'WARN' : 'ERROR';
+  const service = SERVICES[Math.floor(Math.random() * SERVICES.length)];
+  const pool = MESSAGES[level];
+  const msg = pool[Math.floor(Math.random() * pool.length)];
+  const traceId = Math.random().toString(16).substring(2, 10);
+
+  return {
+    ts: new Date().toISOString().split('T')[1].slice(0, -1),
+    level,
+    service,
+    msg: `[trace:${traceId}] ${msg}`
+  };
+}
+
+function matchesFilter(log) {
+  if (activeLevel !== 'ALL' && log.level !== activeLevel) return false;
+  if (!searchQuery) return true;
+  const target = `${log.service} ${log.msg}`.toLowerCase();
+  return target.includes(searchQuery);
+}
+
+function rebuildFilteredLogs() {
+  filteredLogs = ringBuffer.filter(matchesFilter);
+  updateMetrics();
+  renderVirtualRows();
+}
+
+// Virtualized DOM Renderer (Only renders visible viewport rows)
+function renderVirtualRows() {
+  const totalHeight = filteredLogs.length * ROW_HEIGHT;
+  spacer.style.height = `${totalHeight}px`;
+
+  const scrollTop = viewport.scrollTop;
+  const viewportHeight = viewport.clientHeight;
+
+  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - 5);
+  const endIndex = Math.min(
+    filteredLogs.length,
+    Math.ceil((scrollTop + viewportHeight) / ROW_HEIGHT) + 5
+  );
+
+  logContent.style.transform = `translateY(${startIndex * ROW_HEIGHT}px)`;
+
+  let html = '';
+  for (let i = startIndex; i < endIndex; i++) {
+    const log = filteredLogs[i];
+    html += `
+      <div class="log-row">
+        <span class="log-ts">${log.ts}</span>
+        <span class="log-badge badge-${log.level}">${log.level}</span>
+        <span class="log-service">${log.service}</span>
+        <span class="log-msg">${log.msg}</span>
+      </div>`;
+  }
+  logContent.innerHTML = html;
+}
+
+function updateMetrics() {
+  bufferCountEl.textContent = `${ringBuffer.length.toLocaleString()} / ${MAX_BUFFER.toLocaleString()}`;
+  matchedCountEl.textContent = filteredLogs.length.toLocaleString();
+
+  if (ringBuffer.length === 0) {
+    errorRateEl.textContent = '0.0%';
+    return;
+  }
+  const errors = ringBuffer.filter((l) => l.level === 'ERROR').length;
+  errorRateEl.textContent = `${((errors / ringBuffer.length) * 100).toFixed(1)}%`;
+}
+
+function drawSparkline() {
+  const w = sparkCanvas.width;
+  const h = sparkCanvas.height;
+  sparkCtx.clearRect(0, 0, w, h);
+
+  const maxVal = Math.max(...throughputHistory, 10);
+  const step = w / (throughputHistory.length - 1);
+
+  sparkCtx.strokeStyle = '#38bdf8';
+  sparkCtx.lineWidth = 2;
+  sparkCtx.beginPath();
+
+  throughputHistory.forEach((val, idx) => {
+    const x = idx * step;
+    const y = h - (val / maxVal) * (h - 6) - 3;
+    if (idx === 0) sparkCtx.moveTo(x, y);
+    else sparkCtx.lineTo(x, y);
+  });
+  sparkCtx.stroke();
+}
+
+// High-frequency ingestion loop (batched every 100ms)
+setInterval(() => {
+  if (isPaused) return;
+
+  const batchSize = Math.max(1, Math.round(logsPerSec / 10));
+  for (let i = 0; i < batchSize; i++) {
+    const entry = generateLog();
+    ringBuffer.push(entry);
+    if (ringBuffer.length > MAX_BUFFER) {
+      ringBuffer.shift();
+    }
+    if (matchesFilter(entry)) {
+      filteredLogs.push(entry);
+      if (filteredLogs.length > MAX_BUFFER) {
+        filteredLogs.shift();
+      }
+    }
+    currentSecCount++;
+  }
+
+  updateMetrics();
+  renderVirtualRows();
+
+  if (autoScroll) {
+    viewport.scrollTop = viewport.scrollHeight;
+  }
+}, 100);
+
+// 1-second throughput tracker
+setInterval(() => {
+  throughputHistory.push(isPaused ? 0 : currentSecCount);
+  throughputHistory.shift();
+  currentSecCount = 0;
+  drawSparkline();
+}, 1000);
+
+// Event Listeners
+viewport.addEventListener('scroll', () => {
+  const isAtBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 40;
+  autoScroll = isAtBottom;
+  jumpBottomBtn.classList.toggle('hidden', isAtBottom);
+  renderVirtualRows();
+});
+
+jumpBottomBtn.addEventListener('click', () => {
+  autoScroll = true;
+  viewport.scrollTop = viewport.scrollHeight;
+  jumpBottomBtn.classList.add('hidden');
+});
+
+document.querySelectorAll('.filter-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.filter-btn').forEach((b) => b.classList.remove('active'));
+    btn.classList.add('active');
+    activeLevel = btn.dataset.level;
+    rebuildFilteredLogs();
+  });
+});
+
+document.getElementById('searchInput').addEventListener('input', (e) => {
+  searchQuery = e.target.value.trim().toLowerCase();
+  rebuildFilteredLogs();
+});
+
+document.getElementById('rateSelect').addEventListener('change', (e) => {
+  logsPerSec = Number(e.target.value);
+});
+
+toggleBtn.addEventListener('click', () => {
+  isPaused = !isPaused;
+  toggleBtn.textContent = isPaused ? 'Resume' : 'Pause';
+  streamDot.classList.toggle('paused', isPaused);
+});
+
+document.getElementById('clearBtn').addEventListener('click', () => {
+  ringBuffer = [];
+  filteredLogs = [];
+  updateMetrics();
+  renderVirtualRows();
+});
+
+  </script>
+  <style>
+    :root {
+  --bg-base: #0b0f19;
+  --bg-surface: #111827;
+  --bg-elevated: #1f2937;
+  --border: #283244;
+  --text-primary: #f3f4f6;
+  --text-muted: #9ca3af;
+  --accent: #38bdf8;
+  --info: #34d399;
+  --warn: #fbbf24;
+  --error: #f87171;
+  --font-mono: 'JetBrains Mono', 'Fira Code', monospace;
+  --font-sans: system-ui, -apple-system, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.topbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 12px 20px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand h1 {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.brand span {
+  color: var(--accent);
+  font-weight: 400;
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--info);
+  box-shadow: 0 0 8px var(--info);
+}
+
+.status-dot.paused {
+  background: var(--warn);
+  box-shadow: none;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.filter-group {
+  display: flex;
+  background: var(--bg-base);
+  padding: 3px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+}
+
+.filter-btn {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.filter-btn.active {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+input, select, button {
+  font-family: inherit;
+  font-size: 13px;
+}
+
+#searchInput {
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  padding: 6px 12px;
+  border-radius: 6px;
+  width: 260px;
+  outline: none;
+}
+
+#searchInput:focus {
+  border-color: var(--accent);
+}
+
+select, .btn-secondary {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-primary);
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: #0b0f19;
+  font-weight: 600;
+  border: none;
+  padding: 6px 14px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.metrics-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  padding: 12px 20px;
+  background: var(--bg-base);
+  border-bottom: 1px solid var(--border);
+}
+
+.metric-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  padding: 10px 14px;
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.metric-label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.metric-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.error-text { color: var(--error); }
+
+.log-viewport {
+  flex: 1;
+  overflow-y: auto;
+  position: relative;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.log-spacer {
+  position: relative;
+  width: 100%;
+}
+
+.log-content {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+}
+
+.log-row {
+  height: 32px;
+  display: flex;
+  align-items: center;
+  padding: 0 20px;
+  border-bottom: 1px solid rgba(40, 50, 68, 0.45);
+  gap: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.log-row:hover {
+  background: rgba(56, 189, 248, 0.06);
+}
+
+.log-ts { color: var(--text-muted); flex-shrink: 0; }
+.log-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 4px;
+  width: 52px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.badge-INFO { background: rgba(52, 211, 153, 0.15); color: var(--info); }
+.badge-WARN { background: rgba(251, 191, 36, 0.15); color: var(--warn); }
+.badge-ERROR { background: rgba(248, 113, 113, 0.15); color: var(--error); }
+
+.log-service {
+  color: var(--accent);
+  width: 130px;
+  flex-shrink: 0;
+}
+
+.log-msg {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.jump-btn {
+  position: fixed;
+  bottom: 24px;
+  right: 32px;
+  background: var(--accent);
+  color: #0b0f19;
+  font-weight: 700;
+  border: none;
+  padding: 8px 16px;
+  border-radius: 999px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+
+.hidden { display: none; }
+
+  </style>
+</body>
+</html>
